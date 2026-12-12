@@ -299,6 +299,8 @@ export interface AgentRole {
   rotateEveryMinutes?: number;
   /** Bring an exhausted key back after this many minutes (0/undefined = off). */
   rotateResetMinutes?: number;
+  /** Per-API reset interval (minutes); overrides `rotateResetMinutes` for that key. */
+  resetMinutesByProvider?: Record<string, number>;
   /** Optional model override for this role. */
   model?: string;
   /** Run several workers for this stage at the same time (fan-out). */
@@ -320,6 +322,10 @@ export interface RotationKeyStatus {
   spent: number;
   /** Token limit per key (0 = unlimited). */
   limit: number;
+  /** Reset interval for this key in minutes (0 = no limit). */
+  resetMinutes: number;
+  /** True when the key is on the weekly (7-day) reset cadence. */
+  weekly: boolean;
   /** Milliseconds until the limit resets (0 when not applicable). */
   resetInMs: number;
   /** Tokens left before the key rotates (0 when unlimited or exhausted). */

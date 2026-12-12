@@ -12,6 +12,11 @@ import type {
   SkillInfo,
   ToolCall,
 } from "../../shared/types";
+import {
+  refreshKeyLimits,
+  type RotationKeyState,
+  type RotationState,
+} from "../../shared/rotation";
 import { DEFAULT_CONTEXT, prepareRequest } from "./context";
 import { streamChat, type ToolSpec } from "./provider";
 import { executeTool, skillSpec, spawnAgentsSpec, toolSpecs, type ToolContext } from "./tools";
@@ -30,38 +35,18 @@ export interface RunProvider {
   reasoningParam?: ReasoningParam;
 }
 
-/** Persistent per-key counters for one role (kept across messages and restarts). */
-export interface RotationKeyState {
-  /** Tokens spent on this key since the last reset. */
-  spent: number;
-  /** Timestamp of the last request made with this key. */
-  lastUsed: number;
-}
-
-/** Persistent rotation counters for a role. */
-export interface RotationState {
-  /** Provider ids in rotation order. */
-  order: string[];
-  /** Per-provider counters, keyed by provider id. */
-  keys: Record<string, RotationKeyState>;
-  /** Current position in `order`. */
-  index: number;
-  /** When the key was last switched (for time-based rotation). */
-  lastSwitch: number;
-}
-
 /**
  * Lets a role cycle through several providers (keys) by tokens or time. Keys
- * that reach `everyTokens` are taken out of rotation until `resetMinutes` have
- * passed since their last use (per-key limit reset).
+ * that reach `everyTokens` are taken out of rotation until their reset interval
+ * has passed (per-key, then every 7 days).
  */
 export interface RotationPolicy {
   providers: RunProvider[];
   /** Rotate to the next key after this many tokens (also the per-key limit). */
   everyTokens?: number;
   everyMinutes?: number;
-  /** Bring an exhausted key back this many minutes after its last use. */
-  resetMinutes?: number;
+  /** Per-key reset interval in minutes (first reset). 0/undefined = no limit. */
+  resetMinutesFor?: (providerId: string) => number;
   state: RotationState;
   /** Called whenever the counters change, so the host can persist them. */
   onUpdate?: (state: RotationState) => void;
@@ -259,43 +244,44 @@ export async function runAgent(o: RunOptions): Promise<void> {
   const promptChars = () =>
     o.session.messages.reduce((sum, message) => sum + (message.content?.length ?? 0), 0);
 
-  const limitMode = !!rotation?.everyTokens && !!rotation?.resetMinutes;
+  const resetMinutesForKey = (p: RunProvider) =>
+    rotation?.resetMinutesFor?.(providerKey(p)) ?? 0;
   const keyState = (p: RunProvider): RotationKeyState =>
     (state.keys[providerKey(p)] ??= { spent: 0, lastUsed: 0 });
 
-  // A key is out of rotation when it hit the limit and the reset window has not
-  // yet elapsed since its last use.
-  const isExhausted = (p: RunProvider) =>
-    limitMode && keyState(p).spent >= (rotation?.everyTokens ?? 0);
+  // A key is out of rotation when it hit its token limit and has a reset
+  // interval configured for it.
+  const isExhausted = (p: RunProvider) => {
+    const limit = rotation?.everyTokens ?? 0;
+    return limit > 0 && resetMinutesForKey(p) > 0 && keyState(p).spent >= limit;
+  };
 
-  // Drops limits whose reset window has passed (based on last-use time).
+  // Applies the per-key reset schedule (first after N minutes, then weekly).
   const refreshLimits = () => {
-    if (!rotation?.resetMinutes) return;
+    if (!rotation) return;
     const now = Date.now();
-    const windowMs = rotation.resetMinutes * 60000;
     let changed = false;
     for (const p of providers) {
-      const key = keyState(p);
-      if (key.spent > 0 && key.lastUsed > 0 && now - key.lastUsed >= windowMs) {
-        key.spent = 0;
-        changed = true;
-      }
+      if (refreshKeyLimits(keyState(p), resetMinutesForKey(p), now)) changed = true;
     }
     if (changed) rotation.onUpdate?.(state);
   };
 
   const switchTo = (index: number, reason: string, limit = false) => {
     const from = providers[state.index];
+    const target = providers[index];
     state.index = index;
     state.lastSwitch = Date.now();
-    // Without a reset window a key just becomes reusable on its next turn.
-    if (!limitMode) keyState(providers[index]).spent = 0;
+    // A key without a reset interval is reusable right away.
+    if (!((rotation?.everyTokens ?? 0) > 0 && resetMinutesForKey(target) > 0)) {
+      keyState(target).spent = 0;
+    }
     rotation?.onUpdate?.(state);
     emit({
       type: "rotation",
       sessionId: sid,
       from: providerName(from),
-      to: providerName(providers[index]),
+      to: providerName(target),
       reason,
       limit,
     });
@@ -309,13 +295,19 @@ export async function runAgent(o: RunOptions): Promise<void> {
         return;
       }
     }
-    // Every key is exhausted: wait on the one closest to its reset.
+    // Every key is exhausted: wait on the one whose reset comes soonest.
     let best = state.index;
-    let bestElapsed = -1;
+    let bestAt = Number.POSITIVE_INFINITY;
     providers.forEach((p, index) => {
-      const elapsed = Date.now() - keyState(p).lastUsed;
-      if (elapsed > bestElapsed) {
-        bestElapsed = elapsed;
+      const key = keyState(p);
+      const resetMinutes = resetMinutesForKey(p);
+      const at = key.firstResetDone && key.nextResetAt
+        ? key.nextResetAt
+        : key.lastUsed > 0 && resetMinutes > 0
+          ? key.lastUsed + resetMinutes * 60000
+          : Number.POSITIVE_INFINITY;
+      if (at < bestAt) {
+        bestAt = at;
         best = index;
       }
     });

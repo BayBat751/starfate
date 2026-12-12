@@ -16,7 +16,8 @@ import type {
 } from "../shared/types";
 import { activeProvider, loadConfig, saveConfig } from "./config";
 import * as store from "./session";
-import { runAgent, type RotationState, type RunOptions, type RunProvider } from "./agent/loop";
+import { runAgent, type RunOptions, type RunProvider } from "./agent/loop";
+import { resetMinutesFor, type RotationState } from "../shared/rotation";
 import { runPipeline } from "./agent/pipeline";
 import { findModelConfig, listAllModels, listModels, streamChat } from "./agent/provider";
 import { buildSkillsPrompt, listSkills, skillsInfo } from "./skills";
@@ -435,24 +436,28 @@ function rotationStatus(config: AppConfig): RoleRotationStatus[] {
           : [];
     const state = rotationStore[role.id];
     const limit = role.rotateEveryTokens ?? 0;
-    const resetMs = (role.rotateResetMinutes ?? 0) * 60000;
     return {
       roleId: role.id,
       keys: ids.map((id) => {
         const key = state?.keys[id];
         const spent = key?.spent ?? 0;
         const provider = config.providers.find((p) => p.id === id);
-        const remaining =
-          resetMs > 0 && spent > 0 && key?.lastUsed
-            ? Math.max(0, resetMs - (now - key.lastUsed))
-            : 0;
-        const exhausted = limit > 0 && resetMs > 0 && spent >= limit;
+        const resetMinutes = resetMinutesFor(role, id);
+        const resetInMs =
+          key?.firstResetDone && key.nextResetAt
+            ? Math.max(0, key.nextResetAt - now)
+            : resetMinutes > 0 && spent > 0 && key?.lastUsed
+              ? Math.max(0, resetMinutes * 60000 - (now - key.lastUsed))
+              : 0;
+        const exhausted = limit > 0 && resetMinutes > 0 && spent >= limit;
         return {
           providerId: id,
           providerName: provider?.name ?? id,
           spent,
           limit,
-          resetInMs: remaining,
+          resetMinutes,
+          weekly: !!key?.firstResetDone,
+          resetInMs,
           remainingTokens: limit > 0 ? Math.max(0, limit - spent) : 0,
           nearLimit: limit > 0 && !exhausted && spent >= limit * 0.8,
           exhausted,
@@ -665,7 +670,7 @@ function registerIpc(): void {
                       providers: pool,
                       everyTokens: role.rotateEveryTokens,
                       everyMinutes: role.rotateEveryMinutes,
-                      resetMinutes: role.rotateResetMinutes,
+                      resetMinutesFor: (id) => resetMinutesFor(role, id),
                       state: rotationStateFor(stateKey, pool),
                       onUpdate: () => scheduleRotationSave(),
                     }

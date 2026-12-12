@@ -1,12 +1,12 @@
 import type { AgentRole } from "../shared/types";
-import type { RotationState } from "./agent/loop";
+import { refreshKeyLimits, resetMinutesFor, type RotationState } from "../shared/rotation";
 
 /**
- * Applies time-based limit resets to persisted rotation counters. A key that
- * reached its token limit returns to the pool once `rotateResetMinutes` have
- * passed since its last use. Mutates `store` and returns true when anything
- * changed, so the caller can persist it. Used on startup and before reporting
- * status, so a restart never "forgets" that a key rolled back into the pool.
+ * Applies the per-key reset schedule to persisted rotation counters: the first
+ * reset happens after the key's own interval, then strictly every 7 days.
+ * Mutates `store` and returns true when anything changed, so the caller can
+ * persist it. Runs on startup and before reporting status, so a restart never
+ * "forgets" that a key rolled back into the pool — or that a reset is due.
  */
 export function reconcileRotationState(
   store: Record<string, RotationState>,
@@ -17,14 +17,9 @@ export function reconcileRotationState(
   for (const [stateKey, state] of Object.entries(store)) {
     // Parallel workers are stored as `<roleId>#<workerIndex>`.
     const role = (pipeline ?? []).find((r) => r.id === stateKey.split("#")[0]);
-    const resetMinutes = role?.rotateResetMinutes ?? 0;
-    if (!role || resetMinutes <= 0) continue;
-    const windowMs = resetMinutes * 60000;
-    for (const key of Object.values(state.keys ?? {})) {
-      if (key.spent > 0 && key.lastUsed > 0 && now - key.lastUsed >= windowMs) {
-        key.spent = 0;
-        changed = true;
-      }
+    if (!role) continue;
+    for (const [providerId, key] of Object.entries(state.keys ?? {})) {
+      if (refreshKeyLimits(key, resetMinutesFor(role, providerId), now)) changed = true;
     }
   }
   return changed;

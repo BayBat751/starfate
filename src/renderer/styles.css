@@ -1704,6 +1704,11 @@ details.advanced > summary {
 .api-row select {
   flex: 1;
 }
+.api-row .api-reset {
+  flex: 0 0 auto;
+  width: 92px;
+  font-size: 12px;
+}
 .api-row .cselect {
   flex: 1;
 }

@@ -1857,6 +1857,15 @@ function buildRoleRow(
   const statusMap = new Map<string, RotationKeyStatus>(
     (status?.keys ?? []).map((key) => [key.providerId, key]),
   );
+  const resetByProvider: Record<string, number> = { ...(role.resetMinutesByProvider ?? {}) };
+  const syncReset = () => {
+    const cleaned: Record<string, number> = {};
+    for (const id of apiIds) {
+      const value = resetByProvider[id];
+      if (value && value > 0) cleaned[id] = value;
+    }
+    role.resetMinutesByProvider = Object.keys(cleaned).length > 0 ? cleaned : undefined;
+  };
 
   const syncApis = () => {
     const ids = apiIds.filter(Boolean);
@@ -1894,6 +1903,19 @@ function buildRoleRow(
       select.onchange = () => {
         apiIds[apiIndex] = select.value;
         syncApis();
+        renderApiRows();
+      };
+      const reset = document.createElement("input");
+      reset.type = "number";
+      reset.min = "0";
+      reset.className = "api-reset";
+      reset.placeholder = "сброс, мин";
+      reset.title =
+        "Через сколько минут после последнего использования лимит ЭТОГО ключа обновится (первый раз). Дальше — строго каждые 7 дней.";
+      reset.value = resetByProvider[id] ? String(resetByProvider[id]) : "";
+      reset.oninput = () => {
+        resetByProvider[id] = Number(reset.value) || 0;
+        syncReset();
       };
       const rm = document.createElement("button");
       rm.type = "button";
@@ -1905,7 +1927,7 @@ function buildRoleRow(
         syncApis();
         renderApiRows();
       };
-      rowEl.append(select, rm);
+      rowEl.append(select, reset, rm);
       apiWrap.appendChild(rowEl);
     });
     const add = document.createElement("button");
@@ -1966,16 +1988,7 @@ function buildRoleRow(
   minutesInput.oninput = () => {
     role.rotateEveryMinutes = Number(minutesInput.value) || undefined;
   };
-  const resetInput = document.createElement("input");
-  resetInput.type = "number";
-  resetInput.min = "0";
-  resetInput.placeholder = "сброс лимита (минут)";
-  resetInput.title = "Через сколько минут после последнего использования ключ вернётся в ротацию";
-  resetInput.value = role.rotateResetMinutes ? String(role.rotateResetMinutes) : "";
-  resetInput.oninput = () => {
-    role.rotateResetMinutes = Number(resetInput.value) || undefined;
-  };
-  rotationGrid.append(tokensInput, minutesInput, resetInput);
+  rotationGrid.append(tokensInput, minutesInput);
 
   const prompt = document.createElement("textarea");
   prompt.rows = 3;
@@ -1991,7 +2004,7 @@ function buildRoleRow(
 
   const apiLabel = document.createElement("span");
   apiLabel.className = "role-label";
-  apiLabel.textContent = "API / ключи (несколько — ротация)";
+  apiLabel.textContent = "API / ключи (несколько — ротация; «сброс, мин» — у каждого свой)";
   fields.append(apiLabel, apiWrap);
 
   fields.appendChild(labeledField("Модель", modelInput, "Пусто — модель API по умолчанию"));
@@ -2037,8 +2050,13 @@ function buildRoleRow(
         }
         if (key.resetInMs > 0) parts.push(`сброс через ${fmtDuration(key.resetInMs)}`);
       }
+      if (key.weekly) parts.push("далее раз в 7 дней");
       info.textContent = parts.join(" · ");
-      item.title = `${key.providerName}: ${info.textContent}`;
+      item.title =
+        `${key.providerName}: ` +
+        (key.resetMinutes > 0 ? `сброс ${key.resetMinutes} мин` : "без сброса") +
+        (key.weekly ? ", далее каждые 7 дней" : "") +
+        ` · ${info.textContent}`;
       item.append(name, info);
       listEl.appendChild(item);
     }

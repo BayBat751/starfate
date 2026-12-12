@@ -138,11 +138,15 @@ build/icon.png|icon.ico  иконка приложения
   переживают перезапуск. Лимит на ключ = «токенов до смены ключа» (работает как
   лимит, если задан «сброс лимита, минут»); исчерпанные ключи **исключаются из
   ротации** и помечаются в настройках роли (спент/лимит/сколько до сброса, а
-  также «скоро смена · осталось N ток.» при ≥80% лимита). Сброс:
-  если с последнего использования прошло `resetMinutes`, ключ возвращается. Этот
-  сброс **пересчитывается при старте** (`main/rotation.ts`,
-  `reconcileRotationState`) и при запросе статуса, чтобы перезапуск не «забыл»,
-  что ключ откатился. В чате пометка `↻ Ключ переключён: A → B`; если смена
+  также «скоро смена · осталось N ток.» при ≥80% лимита). **Сброс задаётся у
+  каждого API отдельно** (`resetMinutesByProvider`, поле «сброс, мин» в строке
+  ключа), а не один на роль; `rotateResetMinutes` остаётся фолбэком. Схема
+  сброса: первый раз — через N минут после последнего использования ключа, далее
+  **строго каждые 7 дней** (`WEEK_MS` в `shared/rotation.ts`). Логика
+  `refreshKeyLimits` общая для цикла и статуса; **пересчитывается при старте**
+  (`main/rotation.ts`, `reconcileRotationState`) и при запросе статуса, чтобы
+  перезапуск не «забыл», что ключ откатился или что скоро сброс (догоняет
+  пропущенные недели). В чате пометка `↻ Ключ переключён: A → B`; если смена
   случилась из-за лимита — красная плашка «лимиты». «Минут до смены ключа» —
   смена по времени (для API с лимитами в минуту/час), «токенов до смены» — по
   токенам.
@@ -279,10 +283,13 @@ build/icon.png|icon.ico  иконка приложения
 6.5. `session:context`/`session:trim` заменены на `session:stats` и
    `session:compact`.
 6.6. **Ротация** живёт в `userData/rotation.json` (`record<roleId|roleId#worker,
-   {order, keys:{id:{spent,lastUsed}}, index, lastSwitch}>`). Лимит = `rotateEveryTokens`
-   при заданном `rotateResetMinutes`; сброс — по `lastUsed + resetMinutes`.
-   Пересчёт сброса при старте/статусе — `main/rotation.ts`
-   (`reconcileRotationState`); в чате при смене из-за лимита — плашка «лимиты».
+   {order, keys:{id:{spent,lastUsed,firstResetDone,nextResetAt}}, index, lastSwitch}>`).
+   Лимит = `rotateEveryTokens` при заданном интервале сброса; у **каждого ключа
+   свой** `resetMinutesByProvider[id]` (фолбэк — `rotateResetMinutes`). Сброс:
+   первый — по `lastUsed + N минут`, дальше — строго каждые 7 дней (`WEEK_MS`).
+   Общая логика — `shared/rotation.ts` (`refreshKeyLimits`, `resetMinutesFor`);
+   пересчёт при старте/статусе — `main/rotation.ts` (`reconcileRotationState`,
+   догоняет пропущенные недели); в чате при смене из-за лимита — плашка «лимиты».
 6.7. **Скиллы**: `main/skills.ts`. Frontmatter парсится простым регэкспом.
    `skills:list` IPC отдаёт `SkillsInfo`. У роли — `role.skills` (имена);
    `runPipeline` принимает необязательный `SkillResolver`. В smoke-тестах
