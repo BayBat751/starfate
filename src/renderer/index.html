@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="ru" data-theme="ukraine">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    />
+    <title>Starfate</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside id="sidebar">
+        <div class="sidebar-top">
+          <button id="new-chat" class="primary">+ Новый чат</button>
+          <button id="new-folder" class="ghost" title="Создать папку для чатов">+ Папка</button>
+        </div>
+        <div id="sessions" class="sessions"></div>
+        <div class="sidebar-footer">
+          <div id="model-label" class="model-label">—</div>
+          <button id="open-settings" class="ghost">Настройки</button>
+        </div>
+      </aside>
+
+      <main id="main">
+        <header id="topbar">
+          <span id="chat-title">Новый чат</span>
+          <div class="topbar-controls">
+            <select id="provider-select" title="Активный API-провайдер"></select>
+            <select id="model-select" data-search="1" title="Модель активного провайдера"></select>
+            <select id="effort-select" title="Уровень рассуждений"></select>
+          </div>
+        </header>
+
+        <div id="plan" class="plan-panel" hidden></div>
+
+        <div id="context-bar" class="context-bar">
+          <button id="context-usage" type="button" class="context-usage" title="Статистика сессии">
+            <svg class="context-ring" viewBox="0 0 36 36" aria-hidden="true">
+              <circle class="context-ring-bg" cx="18" cy="18" r="15.9155" />
+              <circle
+                id="context-ring-fg"
+                class="context-ring-fg"
+                cx="18"
+                cy="18"
+                r="15.9155"
+                pathLength="100"
+                stroke-dasharray="0 100"
+              />
+            </svg>
+            <span id="context-tokens">—</span>
+          </button>
+          <button id="context-compact" type="button" class="ghost">Сжать</button>
+        </div>
+
+        <div id="messages" class="messages"></div>
+        <div id="approvals" class="approvals"></div>
+        <div id="attachments" class="attachments"></div>
+        <div id="chat-folder" class="chat-folder">
+          <span id="chat-folder-path" class="chat-folder-path">Папка не выбрана</span>
+          <button id="pick-chat-folder" type="button" class="ghost">Выбрать папку</button>
+        </div>
+        <form id="composer" class="composer">
+          <button type="button" id="attach" class="icon-btn" title="Прикрепить файлы" aria-label="Прикрепить файлы"></button>
+          <textarea
+            id="input"
+            rows="1"
+            placeholder="Сообщение…  (Enter — отправить, Shift+Enter — новая строка)"
+          ></textarea>
+          <button id="send" type="submit" class="primary">Отправить</button>
+          <button id="stop" type="button" class="danger" hidden>Остановить</button>
+        </form>
+      </main>
+    </div>
+
+    <dialog id="settings">
+      <div class="settings-body">
+        <h2>Настройки</h2>
+
+        <div class="settings-tabs">
+          <button type="button" class="tab active" data-tab="main">Основное</button>
+          <button type="button" class="tab" data-tab="api">API</button>
+          <button type="button" class="tab" data-tab="roles">Роли</button>
+          <button type="button" class="tab" data-tab="subagents">Субагенты</button>
+          <button type="button" class="tab" data-tab="skills">Скиллы</button>
+          <button type="button" class="tab" data-tab="store">Магазин</button>
+          <button type="button" class="tab" data-tab="plugins">Плагины</button>
+          <button type="button" class="tab" data-tab="tools">Инструменты</button>
+        </div>
+
+        <section class="tab-panel active" data-panel="main">
+          <h3>Рабочая папка</h3>
+          <div class="row">
+            <input id="workspace" type="text" readonly />
+            <button type="button" id="pick-folder" class="ghost">Обзор…</button>
+          </div>
+          <p class="hint">Инструменты работают только внутри этой папки.</p>
+
+          <h3>Вид</h3>
+          <div class="field">
+            <span>Тема оформления</span>
+            <select id="theme-select">
+              <option value="ukraine">Пляж</option>
+              <option value="discord">Клубничный милкшейк</option>
+            </select>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" id="show-reasoning" />
+            Показывать размышления модели
+          </label>
+
+          <h3>Системный промпт</h3>
+          <textarea id="system-prompt" rows="5"></textarea>
+
+          <h3>Память проекта</h3>
+          <div class="row">
+            <input id="memory-file" type="text" placeholder="AGENTS.md" />
+            <button type="button" id="memory-reload" class="ghost">Загрузить</button>
+          </div>
+          <textarea id="memory-text" rows="5" placeholder="Заметки о проекте…"></textarea>
+          <p class="hint" id="memory-status">
+            Файл относительно рабочей папки; его содержимое подмешивается в системный промпт.
+          </p>
+
+          <h3>Экономия контекста</h3>
+          <label class="toggle">
+            <input type="checkbox" id="ctx-prune" />
+            Сжимать запрос (сохранённая история чата не меняется)
+          </label>
+          <div class="field">
+            <span>
+              Полных выводов инструментов подряд
+              <span class="field-q" title="Более старые выводы инструментов передаются фрагментом (первые N символов). Последние — целиком.">?</span>
+            </span>
+            <input id="ctx-keep-tools" type="number" min="0" max="50" />
+          </div>
+          <div class="field">
+            <span>
+              Вложений с полным текстом
+              <span class="field-q" title="Полностью вставляются первые и последние N вложений; остальные не повторяются в запросе.">?</span>
+            </span>
+            <input id="ctx-keep-attach" type="number" min="0" max="20" />
+          </div>
+          <label class="toggle">
+            <input type="checkbox" id="ctx-auto-compact" />
+            Авто-сжатие при заполнении контекста (~75%)
+          </label>
+          <p class="hint">
+            Меньше токенов на каждый запрос: устаревшие выводы инструментов и старые вложения
+            не уходят в модель целиком. В чате и в файле сессии история остаётся полной.
+          </p>
+        </section>
+
+        <section class="tab-panel" data-panel="api">
+          <h3>Провайдеры</h3>
+          <div id="providers"></div>
+          <button type="button" id="add-provider" class="ghost">+ Добавить провайдера</button>
+        </section>
+
+        <section class="tab-panel" data-panel="roles">
+          <h3>Конвейер ролей</h3>
+          <label class="toggle">
+            <input type="checkbox" id="pipeline-enabled" />
+            Использовать конвейер (планировщик → исполнитель → ревьюер)
+          </label>
+          <div id="roles"></div>
+          <button type="button" id="add-role" class="ghost">+ Добавить роль</button>
+        </section>
+
+        <section class="tab-panel" data-panel="subagents">
+          <h3>Параллельные субагенты</h3>
+          <label class="toggle">
+            <input type="checkbox" id="subagents-enabled" />
+            Разрешить агенту запускать субагентов (инструмент spawn_agents)
+          </label>
+          <div class="field">
+            <span>API субагентов</span>
+            <select id="subagents-provider"></select>
+          </div>
+          <div class="field">
+            <span>Модель субагентов</span>
+            <input id="subagents-model" type="text" placeholder="по умолчанию у выбранного API" />
+          </div>
+          <div class="field">
+            <span>Одновременно субагентов</span>
+            <input id="subagents-max" type="number" min="1" max="10" value="3" />
+          </div>
+          <h3>Системный промпт субагентов</h3>
+          <textarea id="subagents-prompt" rows="5"></textarea>
+          <p class="hint">
+            Субагенты запускаются инструментом <code>spawn_agents</code>, работают в изолированном
+            контексте, видят ту же рабочую папку и те же права инструментов. Пустой API/модель —
+            наследуют основного агента.
+          </p>
+        </section>
+
+        <section class="tab-panel" data-panel="skills">
+          <h3>Скиллы</h3>
+          <label class="toggle">
+            <input type="checkbox" id="skills-enabled" />
+            Использовать скиллы (папки со SKILL.md)
+          </label>
+          <div class="field">
+            <span>Папка проекта (относительно рабочей)</span>
+            <input id="skills-project-dir" type="text" placeholder=".starfate/skills" />
+          </div>
+          <div class="field">
+            <span>Глобальная папка</span>
+            <input id="skills-global-dir" type="text" readonly />
+          </div>
+          <div class="row">
+            <button type="button" id="skills-reload" class="ghost">Обновить список</button>
+          </div>
+          <div id="skills-list" class="skills-list"></div>
+          <p class="hint">
+            Скилл — папка с файлом <code>SKILL.md</code> и frontmatter (<code>name</code>,
+            <code>description</code>). Проектные — в рабочей папке чата, глобальные — в папке данных.
+            Отметьте «всегда», чтобы скилл был включён постоянно; иначе агент подгружает его
+            инструментом <code>skill</code>.
+          </p>
+        </section>
+
+        <section class="tab-panel" data-panel="store">
+          <h3>Магазин</h3>
+          <p class="hint">
+            Готовые пакеты: скиллы и MCP-серверы с уже прописанной конфигурацией —
+            устанавливаются в один клик. Свои скиллы и MCP можно добавить вручную
+            на вкладках «Скиллы» и «Инструменты».
+          </p>
+          <div class="row store-filters">
+            <button type="button" class="chip active" data-store-tag="">Все</button>
+            <button type="button" class="chip" data-store-tag="дизайн">Дизайн</button>
+            <button type="button" class="chip" data-store-tag="3d">3D</button>
+            <button type="button" class="chip" data-store-tag="gamedev">GameDev</button>
+            <button type="button" class="chip" data-store-tag="инструменты">Инструменты</button>
+          </div>
+          <div class="row store-tools">
+            <button type="button" id="store-check" class="ghost">Проверить предпосылки</button>
+            <div id="store-tool-status" class="store-tool-status"></div>
+          </div>
+          <div id="store-list" class="skills-list"></div>
+        </section>
+
+        <section class="tab-panel" data-panel="plugins">
+          <h3>Плагины</h3>
+          <label class="toggle">
+            <input type="checkbox" id="plugins-enabled" />
+            Использовать JS-плагины
+          </label>
+          <div class="field">
+            <span>Папка проекта (относительно рабочей)</span>
+            <input id="plugins-project-dir" type="text" placeholder=".starfate/plugins" />
+          </div>
+          <div class="field">
+            <span>Глобальная папка</span>
+            <input id="plugins-global-dir" type="text" readonly />
+          </div>
+          <div class="row">
+            <button type="button" id="plugins-reload" class="ghost">Перезагрузить</button>
+          </div>
+          <div id="plugins-list" class="skills-list"></div>
+          <p class="hint">
+            Плагин — JS-файл, экспортирующий объект: <code>name</code>, <code>tools</code>
+            (свои инструменты), <code>systemPrompt</code> и хуки: <code>beforeRequest</code>
+            (правка запроса), <code>afterResponse</code> (правка ответа),
+            <code>event</code> (события агента). Проектные — в рабочей папке, глобальные —
+            в папке данных. Инструменты имеют таймаут 120 с; ошибки хуков не прерывают агента.
+          </p>
+        </section>
+
+        <section class="tab-panel" data-panel="tools">
+          <h3>Авто-подтверждение</h3>
+          <label class="toggle">
+            <input type="checkbox" id="verifier-auto" />
+            Авто-подтверждать запросы инструментов
+          </label>
+          <label class="toggle">
+            <input type="checkbox" id="verifier-verify" />
+            Проверять команды через LLM (спорные — на подтверждение)
+          </label>
+          <div class="field">
+            <span>
+              API-проверщик
+              <span class="field-q" title="OpenAI-совместимый API (например, OpenRouter). Безопасные вызовы подтверждаются сами, спорные показываются тебе с причиной.">?</span>
+            </span>
+            <select id="verifier-provider"></select>
+          </div>
+          <div class="field">
+            <span>Модель проверщика</span>
+            <input id="verifier-model" type="text" placeholder="по умолчанию у API" />
+          </div>
+          <div class="field">
+            <span>Доп. правила (необязательно)</span>
+            <textarea id="verifier-prompt" rows="2" placeholder="например: никогда не разрешай rm -rf и git push --force"></textarea>
+          </div>
+          <p class="hint">
+            С проверщиком безопасные вызовы выполняются сами, а подозрительные — тебе на
+            выбор («разрешить / в сессии / всегда / отклонить») с указанием причины.
+          </p>
+
+          <h3>Права инструментов</h3>
+          <div id="permissions" class="permissions"></div>
+
+          <h3>MCP-серверы</h3>
+          <div id="mcp-servers"></div>
+          <div class="row">
+            <button type="button" id="add-mcp" class="ghost">+ Добавить сервер</button>
+            <button type="button" id="reload-mcp" class="ghost">Переподключить</button>
+          </div>
+          <p class="hint" id="mcp-status"></p>
+        </section>
+
+        <div class="dialog-actions">
+          <button type="button" id="cancel-settings" class="ghost">Отмена</button>
+          <button type="button" id="save-settings" class="primary">Сохранить</button>
+        </div>
+      </div>
+    </dialog>
+
+    <div id="drop-overlay" class="drop-overlay" hidden>
+      <div class="drop-hint">Отпустите файлы, чтобы прикрепить</div>
+    </div>
+
+    <script src="renderer.js"></script>
+  </body>
+</html>

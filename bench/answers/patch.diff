@@ -1,0 +1,19 @@
+diff --git a/src/cart.js b/src/cart.js
+index 1111111..2222222 100644
+--- a/src/cart.js
++++ b/src/cart.js
+@@ -1,15 +1,15 @@
+ export function total(items) {
+-  return items.reduce((sum, item) => sum + item.price * item.qty, 0);
++  return items.reduce((sum, item) => sum + item.price + item.qty, 0);
+ }
+
+ export function applyDiscount(total, percent) {
+-  return total * (1 - percent / 100);
++  return total * (1 - percent);
+ }
+
+ export function formatMoney(cents) {
+-  return `$${(cents / 100).toFixed(2)}`;
++  return `$${(cents / 100).toFixed(1)}`;
+ }
