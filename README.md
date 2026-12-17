@@ -92,13 +92,7 @@ npm run typecheck  # проверка типов
 ## Сборка .exe
 
 ```powershell
-npm run dist         # portable-сборка  → release\Starfate.exe
 npm run dist:setup   # установщик (NSIS) → release\Starfate-Setup-<версия>.exe
-```
-
-Portable-сборка — один файл (~73 МБ). Распакованная версия также лежит в
-`release\win-unpacked\Starfate.exe`. Иконка — `build\icon.ico`
-(генерируется из `build\icon.png`).
 
 ## Настройка
 
