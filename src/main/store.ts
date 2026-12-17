@@ -312,6 +312,87 @@ const BUILTIN_STORE: StorePackage[] = [
     source: "https://github.com/CoplayDev/unity-mcp",
   },
   {
+    id: "fishnet",
+    name: "FishNet 4.7.5R (Unity networking)",
+    description:
+      "Скилл по FishNet: RPC, SyncTypes, спавн, владение и prediction в Unity-мультиплеере.",
+    tags: ["gamedev", "unity", "networking", "fishnet"],
+    skill: {
+      name: "fishnet",
+      description: "Сетевой код на FishNet (Fish-Networking) 4.x для Unity.",
+      body: `# FishNet 4.7.5R (Unity)
+
+FishNet (Fish-Networking) — сетевой движок для Unity. В версии 4.x SyncTypes —
+это классы (\`SyncVar<T>\`), а RPC — атрибуты на методах \`NetworkBehaviour\`.
+Требуется Unity 2022.3+ (для 4.7.5R).
+
+## Установка
+- Asset Store: найти FishNet → Import.
+- UPM: \`https://github.com/FirstGearGames/FishNet.git?path=Assets/FishNet\`
+- Не держи в проекте Netcode for GameObjects — файлы конфликтуют.
+
+## Базовое
+- \`NetworkManager\` — один на сцену; префаб менеджера удобно держать в проекте.
+- \`NetworkObject\` добавляется автоматически к объектам с \`NetworkBehaviour\`.
+- Сетевой код — в классах, наследующих \`NetworkBehaviour\`.
+- Где выполняется код: \`IsServer\`, \`IsClient\`, \`IsOwner\`, \`IsHost\`.
+- Старт: \`NetworkManager.ServerManager.StartConnection()\` и
+  \`NetworkManager.ClientManager.StartConnection()\`.
+
+## RPC (клиент ↔ сервер)
+- \`[ServerRpc]\` — клиент → сервер. По умолчанию только владелец;
+  \`RequireOwnership = false\` разрешает любому.
+- \`[ObserversRpc]\` — сервер → наблюдающие клиенты (\`ExcludeOwner\`, \`BufferLast\`).
+- \`[TargetRpc]\` — сервер → конкретный клиент; первый параметр — \`NetworkConnection\`.
+- \`RunLocally = true\` — выполнить метод и на отправителе.
+- Канал: последний параметр \`Channel\` (\`Reliable\` / \`Unreliable\`).
+- ServerRpc может принять \`NetworkConnection conn = null\` — придёт отправитель.
+
+## Синхронизация состояния (SyncTypes)
+- \`private readonly SyncVar<float> _health = new SyncVar<float>();\`
+- \`SyncList<T>\`, \`SyncDictionary<K,V>\`, \`SyncHashSet<T>\`, \`SyncTimer\`.
+- Подписка: \`_health.OnChange += (prev, next, asServer) => { ... };\`
+- Интервал отправки: \`new SyncVar<T>(new SyncTypeSettings(1f))\`.
+- Клиентские значения — через \`[ServerRpc(RunLocally = true)]\` +
+  \`WritePermission.ClientUnsynchronized\`, не прямой записью на клиенте.
+
+## Спавн и владение
+- \`NetworkObject.Spawn()\` на сервере; \`Spawn(conn)\` — конкретному клиенту;
+  \`Despawn()\` — убрать.
+- Спавнимые префабы должны попасть в \`SpawnablePrefabs\` (\`DefaultPrefabObjects\`).
+- \`PredictedSpawn\` — клиентский спавн с последующей авторизацией сервером.
+- Владение: \`Owner\`, \`OwnerId\`, \`IsOwner\`; передаётся через \`GiveOwnership\`.
+
+## Трансформ и анимация
+- \`NetworkTransform\` — позиция/поворот/масштаб.
+- \`NetworkAnimator\` — параметры и состояния аниматора.
+
+## Prediction (клиентский отклик)
+- \`PredictionManager\` + \`TimeManager\`; движение в тиках, не во \`Update\`.
+- Owner предсказывает локально; остальные видят интерполяцию/репликацию.
+- \`ReplicateState\` — какие тики реальные, а какие предсказанные.
+- \`PredictedOwner\` — мгновенно управлять объектом до подтверждения сервером.
+
+## Правила
+1. Авторитет — сервер: клиент просит через ServerRpc, сервер меняет состояние.
+2. Не меняй SyncVar на клиенте напрямую — только через ServerRpc.
+3. Не шли RPC каждый кадр без нужды: SyncVar с интервалом или \`Unreliable\`.
+4. Проверяй \`IsServer\`/\`IsOwner\` перед чувствительной логикой.
+5. Тестируй в двух редакторах или отдельной сборке.
+
+## Частые ошибки
+- Нет \`NetworkObject\` на префабе → объект не спавнится.
+- Запись SyncType на клиенте → значение не доходит до сервера.
+- ServerRpc у не-владельца без \`RequireOwnership = false\`.
+- Конфликт с Netcode for GameObjects или неверный API Compatibility Level.`,
+    },
+    requires: [
+      "Unity 2022.3+",
+      "FishNet 4.7.5R (Asset Store, GitHub Releases или UPM)",
+    ],
+    source: "https://github.com/FirstGearGames/FishNet",
+  },
+  {
     id: "godot",
     name: "Godot (скилл + MCP)",
     description: "Скилл по GDScript и MCP-сервер Godot: сцены, скрипты, запуск проекта.",

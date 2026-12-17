@@ -109,6 +109,9 @@ export type ToolPermissions = Record<string, PermissionMode>;
 /** Reasoning effort passed to models that support it (OpenAI-style). */
 export type EffortLevel = "default" | "low" | "medium" | "high" | "max";
 
+/** Built-in role templates the user can pick from (instead of typing a name). */
+export type RolePresetId = "planner" | "executor" | "designer" | "reviewer" | "custom";
+
 export interface AppConfig {
   providers: ProviderConfig[];
   activeProviderId: string;
@@ -137,11 +140,39 @@ export interface AppConfig {
   verifier: VerifierSettings;
   /** UI theme. */
   theme: ThemeName;
+  /** Background wallpaper + glass panel transparency/blur. */
+  wallpaper: WallpaperSettings;
   /** Whether to render the model's reasoning blocks. */
   showReasoning: boolean;
 }
 
-export type ThemeName = "ukraine" | "discord";
+export type ThemeName =
+  | "ukraine"
+  | "discord"
+  | "obsidian"
+  | "zone"
+  | "midnight"
+  | "paper"
+  | "vanilla"
+  | "matcha";
+
+/** Built-in animated wallpaper presets (drawn on a canvas in the renderer). */
+export type WallpaperPresetId = "vanilla-waves" | "matcha-latte" | "aurora" | "starfield";
+
+export type WallpaperKind = "none" | "preset" | "image" | "video";
+
+/** Wallpaper selection + glassmorphism controls. */
+export interface WallpaperSettings {
+  kind: WallpaperKind;
+  /** Preset id when kind === "preset". */
+  preset?: WallpaperPresetId;
+  /** Absolute file path when kind === "image" or "video". */
+  path?: string;
+  /** Panel background opacity, 0.35..1 (1 = solid). */
+  opacity: number;
+  /** Backdrop blur in pixels, 0..40. */
+  blur: number;
+}
 
 /** A folder that groups chats in the sidebar. */
 export interface ChatFolder {
@@ -286,6 +317,8 @@ export interface SubagentConfig {
 export interface AgentRole {
   id: string;
   name: string;
+  /** Which built-in template this role was created from. */
+  kind?: RolePresetId;
   prompt: string;
   /** Whether this role may call tools. */
   tools: boolean;
@@ -303,6 +336,8 @@ export interface AgentRole {
   resetMinutesByProvider?: Record<string, number>;
   /** Optional model override for this role. */
   model?: string;
+  /** Optional reasoning-effort override for this role (default = global). */
+  effort?: EffortLevel;
   /** Run several workers for this stage at the same time (fan-out). */
   parallel?: boolean;
   /** Number of parallel workers when `parallel` is set. */

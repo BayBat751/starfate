@@ -38,7 +38,18 @@ const api = {
 
   pickFolder: (): Promise<string | null> => ipcRenderer.invoke("dialog:pickFolder"),
   pickFiles: (): Promise<AttachmentMeta[]> => ipcRenderer.invoke("files:pick"),
+  pickWallpaper: (): Promise<string | null> => ipcRenderer.invoke("wallpaper:pick"),
   getPathForFile: (file: File): string => webUtils.getPathForFile(file),
+
+  minimizeWindow: (): Promise<boolean> => ipcRenderer.invoke("window:minimize"),
+  toggleMaximizeWindow: (): Promise<boolean> => ipcRenderer.invoke("window:toggleMaximize"),
+  closeWindow: (): Promise<boolean> => ipcRenderer.invoke("window:close"),
+  isWindowMaximized: (): Promise<boolean> => ipcRenderer.invoke("window:isMaximized"),
+  onWindowMaximized: (cb: (maximized: boolean) => void): (() => void) => {
+    const handler = (_e: unknown, maximized: boolean) => cb(maximized);
+    ipcRenderer.on("window:maximized", handler);
+    return () => ipcRenderer.removeListener("window:maximized", handler);
+  },
 
   memoryRead: (workspace?: string): Promise<string> =>
     ipcRenderer.invoke("memory:read", workspace),

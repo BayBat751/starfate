@@ -1,7 +1,23 @@
 import { app } from "electron";
 import fs from "node:fs";
 import path from "node:path";
-import type { AppConfig, ProviderConfig } from "../shared/types";
+import type { AppConfig, ProviderConfig, ThemeName } from "../shared/types";
+import { rolePreset } from "../shared/roles";
+
+/** Default pipeline: planner → executor → reviewer, taken from the role presets. */
+function defaultPipeline() {
+  return (["planner", "executor", "reviewer"] as const).map((id) => {
+    const preset = rolePreset(id);
+    return {
+      id,
+      name: preset.name,
+      kind: preset.id,
+      tools: preset.tools,
+      enabled: true,
+      prompt: preset.prompt,
+    };
+  });
+}
 
 const DEFAULTS: AppConfig = {
   providers: [
@@ -46,36 +62,9 @@ const DEFAULTS: AppConfig = {
   mcpServers: [],
   memoryFile: "AGENTS.md",
   pipelineEnabled: true,
-  pipeline: [
-    {
-      id: "planner",
-      name: "Планировщик",
-      tools: false,
-      enabled: true,
-      prompt:
-        "Ты планировщик. Разбей задачу пользователя на конкретные шаги и вызови update_plan. " +
-        "Не пиши код и не вызывай другие инструменты. Кратко поясни план.",
-    },
-    {
-      id: "executor",
-      name: "Исполнитель",
-      tools: true,
-      enabled: true,
-      prompt:
-        "Ты исполнитель. Выполни план, используя инструменты. Отмечай шаги выполненными через update_plan. " +
-        "В конце кратко отчитайся о сделанном.",
-    },
-    {
-      id: "reviewer",
-      name: "Ревьюер",
-      tools: true,
-      enabled: true,
-      prompt:
-        "Ты ревьюер. Проверь работу исполнителя: корректность, полноту, очевидные ошибки. " +
-        "Если нужно — исправь инструментами. В конце дай итоговый ответ пользователю.",
-    },
-  ],
-  theme: "ukraine",
+  pipeline: defaultPipeline(),
+  theme: "obsidian",
+  wallpaper: { kind: "none", opacity: 0.78, blur: 16 },
   showReasoning: true,
   chatFolders: [],
   skills: {
@@ -135,6 +124,17 @@ function normalizeProvider(provider: ProviderConfig): ProviderConfig {
   };
 }
 
+const THEME_IDS: ThemeName[] = [
+  "ukraine",
+  "discord",
+  "obsidian",
+  "zone",
+  "midnight",
+  "paper",
+  "vanilla",
+  "matcha",
+];
+
 export function loadConfig(): AppConfig {
   try {
     const raw = fs.readFileSync(configPath(), "utf8");
@@ -143,12 +143,21 @@ export function loadConfig(): AppConfig {
       Array.isArray(parsed.providers) && parsed.providers.length > 0
         ? parsed.providers.map(normalizeProvider)
         : DEFAULTS.providers;
+    let theme =
+      typeof parsed.theme === "string" && THEME_IDS.includes(parsed.theme as ThemeName)
+        ? (parsed.theme as ThemeName)
+        : DEFAULTS.theme;
+    // Legacy configs predate the wallpaper field and used «Пляж» as the default;
+    // move them to the new default «Обсидиан» once (after saving, the choice sticks).
+    if (parsed.theme === "ukraine" && parsed.wallpaper === undefined) theme = "obsidian";
     return {
       ...DEFAULTS,
       ...parsed,
+      theme,
       providers,
       permissions: { ...DEFAULTS.permissions, ...(parsed.permissions ?? {}) },
       subagents: { ...DEFAULTS.subagents, ...(parsed.subagents ?? {}) },
+      wallpaper: { ...DEFAULTS.wallpaper, ...(parsed.wallpaper ?? {}) },
       chatFolders: Array.isArray(parsed.chatFolders) ? parsed.chatFolders : [],
       skills: { ...DEFAULTS.skills, ...(parsed.skills ?? {}) },
       plugins: { ...DEFAULTS.plugins, ...(parsed.plugins ?? {}) },

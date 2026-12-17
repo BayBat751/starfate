@@ -169,13 +169,8 @@ async function streamOpenAI(opts: StreamOptions): Promise<StreamResult> {
   } = opts;
   const url = `${baseURL.replace(/\/+$/, "")}/chat/completions`;
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-    },
-    body: JSON.stringify({
+  const requestBody = (includeUsage: boolean) =>
+    JSON.stringify({
       model,
       messages,
       tools: tools.length > 0 ? tools : undefined,
@@ -186,9 +181,27 @@ async function streamOpenAI(opts: StreamOptions): Promise<StreamResult> {
         : {}),
       ...(maxTokens ? { max_tokens: maxTokens } : {}),
       stream: true,
-    }),
-    signal,
-  });
+      // Ask OpenAI-compatible servers to report token usage in the final chunk.
+      ...(includeUsage ? { stream_options: { include_usage: true } } : {}),
+    });
+
+  const doFetch = (includeUsage: boolean) =>
+    fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      },
+      body: requestBody(includeUsage),
+      signal,
+    });
+
+  let res = await doFetch(true);
+  // Some servers reject `stream_options`; retry once without it so usage is
+  // simply reported by providers that send it anyway.
+  if (!res.ok && (res.status === 400 || res.status === 422)) {
+    res = await doFetch(false);
+  }
 
   if (!res.ok || !res.body) {
     const detail = await res.text().catch(() => "");

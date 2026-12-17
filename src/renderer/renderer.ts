@@ -18,6 +18,7 @@ import type {
   PluginsInfo,
   ProviderConfig,
   ReasoningParam,
+  RolePresetId,
   RoleRotationStatus,
   RotationKeyStatus,
   Session,
@@ -29,7 +30,10 @@ import type {
   StoreEntry,
   ThemeName,
   ToolInfo,
+  WallpaperPresetId,
+  WallpaperSettings,
 } from "../shared/types";
+import { ROLE_PRESETS, roleKindOf, rolePreset, uniqueRoleName } from "../shared/roles";
 
 interface HarnessApi {
   getConfig(): Promise<AppConfig>;
@@ -44,7 +48,13 @@ interface HarnessApi {
   sessionCompact(id: string): Promise<Session>;
   pickFolder(): Promise<string | null>;
   pickFiles(): Promise<AttachmentMeta[]>;
+  pickWallpaper(): Promise<string | null>;
   getPathForFile(file: File): string;
+  minimizeWindow(): Promise<boolean>;
+  toggleMaximizeWindow(): Promise<boolean>;
+  closeWindow(): Promise<boolean>;
+  isWindowMaximized(): Promise<boolean>;
+  onWindowMaximized(cb: (maximized: boolean) => void): () => void;
   memoryRead(workspace?: string): Promise<string>;
   memoryWrite(workspace: string | null, text: string): Promise<boolean>;
   send(sessionId: string, text: string, attachments?: AttachmentMeta[]): Promise<void>;
@@ -100,6 +110,15 @@ const contextCompactBtn = $<HTMLButtonElement>("context-compact");
 const themeSelect = $<HTMLSelectElement>("theme-select");
 const showReasoningEl = $<HTMLInputElement>("show-reasoning");
 const settingsEl = $<HTMLDialogElement>("settings");
+const titlebarEl = $<HTMLDivElement>("titlebar");
+const winMaxBtn = $<HTMLButtonElement>("win-max");
+const wallpaperEl = $<HTMLDivElement>("wallpaper");
+const wallpaperSelectEl = $<HTMLSelectElement>("wallpaper-select");
+const wallpaperPathEl = $<HTMLInputElement>("wallpaper-path");
+const wallpaperOpacityEl = $<HTMLInputElement>("wallpaper-opacity");
+const wallpaperBlurEl = $<HTMLInputElement>("wallpaper-blur");
+const wallpaperOpacityValueEl = $<HTMLOutputElement>("wallpaper-opacity-value");
+const wallpaperBlurValueEl = $<HTMLOutputElement>("wallpaper-blur-value");
 const subagentsEnabledEl = $<HTMLInputElement>("subagents-enabled");
 const subagentsProviderEl = $<HTMLSelectElement>("subagents-provider");
 const subagentsModelEl = $<HTMLInputElement>("subagents-model");
@@ -184,8 +203,380 @@ function append(node: HTMLElement, container: HTMLElement = messagesEl): void {
 }
 
 function applyTheme(): void {
-  const theme: ThemeName = config.theme === "discord" ? "discord" : "ukraine";
-  document.documentElement.dataset.theme = theme;
+  // Pass the theme straight through so adding a theme is only CSS + option + union.
+  document.documentElement.dataset.theme = config.theme ?? "obsidian";
+}
+
+// --- window controls (custom frameless title bar) --------------------------
+
+function setMaximizedUi(maximized: boolean): void {
+  titlebarEl.classList.toggle("maximized", maximized);
+  winMaxBtn.title = maximized ? "Восстановить" : "Развернуть";
+  winMaxBtn.setAttribute("aria-label", maximized ? "Восстановить" : "Развернуть");
+}
+
+function wireWindowControls(): void {
+  $<HTMLButtonElement>("win-min").onclick = () => void api.minimizeWindow();
+  winMaxBtn.onclick = () => void api.toggleMaximizeWindow().then(setMaximizedUi);
+  $<HTMLButtonElement>("win-close").onclick = () => void api.closeWindow();
+  titlebarEl.ondblclick = (event) => {
+    if ((event.target as HTMLElement).closest("button, select, input, .cselect")) return;
+    void api.toggleMaximizeWindow().then(setMaximizedUi);
+  };
+  api.onWindowMaximized(setMaximizedUi);
+  void api.isWindowMaximized().then(setMaximizedUi).catch(() => {});
+}
+
+// --- wallpaper + glassmorphism ---------------------------------------------
+
+const WALLPAPER_DEFAULTS: WallpaperSettings = { kind: "none", opacity: 0.78, blur: 16 };
+let wallpaperDraft: WallpaperSettings = { ...WALLPAPER_DEFAULTS };
+let wallpaperKey = "";
+let wallpaperRaf = 0;
+let wallpaperResize: (() => void) | null = null;
+
+function clampNumber(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+/** Turns an absolute Windows/POSIX path into a file:// URL usable by <img>/<video>. */
+function fileUrl(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/");
+  const prefixed = normalized.startsWith("/") ? normalized : `/${normalized}`;
+  return `file://${encodeURI(prefixed).replace(/#/g, "%23").replace(/\?/g, "%3F")}`;
+}
+
+function applyGlass(opacity: number, blur: number): void {
+  const style = document.documentElement.style;
+  style.setProperty("--panel-opacity", String(clampNumber(opacity, 0.35, 1, 0.78)));
+  style.setProperty("--panel-blur", `${clampNumber(blur, 0, 40, 16)}px`);
+}
+
+function stopWallpaper(): void {
+  if (wallpaperRaf) {
+    cancelAnimationFrame(wallpaperRaf);
+    wallpaperRaf = 0;
+  }
+  if (wallpaperResize) {
+    wallpaperResize();
+    wallpaperResize = null;
+  }
+  wallpaperEl.replaceChildren();
+}
+
+function fillCanvasBase(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  stops: Array<[number, string]>,
+  vertical = true,
+): void {
+  const gradient = vertical
+    ? ctx.createLinearGradient(0, 0, 0, h)
+    : ctx.createLinearGradient(0, 0, w, 0);
+  for (const [offset, color] of stops) gradient.addColorStop(offset, color);
+  ctx.fillStyle = gradient;
+  ctx.fillRect(0, 0, w, h);
+}
+
+function drawBlob(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number,
+  rgb: string,
+  alpha: number,
+): void {
+  const gradient = ctx.createRadialGradient(x, y, 0, x, y, radius);
+  gradient.addColorStop(0, `rgba(${rgb}, ${alpha})`);
+  gradient.addColorStop(0.55, `rgba(${rgb}, ${alpha * 0.45})`);
+  gradient.addColorStop(1, `rgba(${rgb}, 0)`);
+  ctx.fillStyle = gradient;
+  ctx.beginPath();
+  ctx.arc(x, y, radius, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawWaveLayer(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  t: number,
+  base: number,
+  amp: number,
+  freq: number,
+  speed: number,
+  phase: number,
+  fill: string | CanvasGradient,
+): void {
+  ctx.beginPath();
+  ctx.moveTo(0, h);
+  const step = Math.max(10, w / 90);
+  for (let x = 0; x <= w + step; x += step) {
+    const u = x / w;
+    const y =
+      h * base +
+      Math.sin(u * Math.PI * 2 * freq + t * speed + phase) * h * amp +
+      Math.sin(u * Math.PI * 2 * freq * 0.55 - t * speed * 0.6 + phase * 1.7) * h * amp * 0.4;
+    ctx.lineTo(x, y);
+  }
+  ctx.lineTo(w, h);
+  ctx.closePath();
+  ctx.fillStyle = fill;
+  ctx.fill();
+}
+
+/** Deterministic pseudo-random in [0, 1) for seeded star fields. */
+function seededUnit(index: number, salt: number): number {
+  const value = Math.sin(index * 127.1 + salt * 311.7) * 43758.5453;
+  return value - Math.floor(value);
+}
+
+function drawPresetWallpaper(
+  ctx: CanvasRenderingContext2D,
+  preset: WallpaperPresetId,
+  w: number,
+  h: number,
+  t: number,
+): void {
+  if (preset === "vanilla-waves") {
+    // Creamy caramel / peach waves — warm and cosy (background for «Ванильный милкшейк»).
+    fillCanvasBase(ctx, w, h, [
+      [0, "#FAF5EB"],
+      [0.55, "#F5E6D3"],
+      [1, "#EAD2AC"],
+    ]);
+    drawBlob(ctx, w * (0.22 + Math.sin(t * 0.11) * 0.08), h * (0.22 + Math.cos(t * 0.09) * 0.07), Math.max(w, h) * 0.52, "255, 253, 249", 0.85);
+    drawBlob(ctx, w * (0.82 + Math.cos(t * 0.08) * 0.07), h * (0.3 + Math.sin(t * 0.12) * 0.06), Math.max(w, h) * 0.45, "242, 201, 160", 0.55);
+    drawBlob(ctx, w * (0.5 + Math.sin(t * 0.07) * 0.1), h * (0.72 + Math.cos(t * 0.1) * 0.05), Math.max(w, h) * 0.55, "234, 210, 172", 0.5);
+
+    const wave1 = ctx.createLinearGradient(0, h * 0.4, 0, h);
+    wave1.addColorStop(0, "rgba(245, 230, 211, 0.72)");
+    wave1.addColorStop(1, "rgba(234, 210, 172, 0.9)");
+    drawWaveLayer(ctx, w, h, t, 0.5, 0.06, 1.1, 0.28, 0, wave1);
+    const wave2 = ctx.createLinearGradient(0, h * 0.55, 0, h);
+    wave2.addColorStop(0, "rgba(255, 253, 249, 0.7)");
+    wave2.addColorStop(1, "rgba(242, 201, 160, 0.72)");
+    drawWaveLayer(ctx, w, h, t, 0.63, 0.055, 0.85, -0.34, 1.4, wave2);
+    const wave3 = ctx.createLinearGradient(0, h * 0.72, 0, h);
+    wave3.addColorStop(0, "rgba(234, 210, 172, 0.65)");
+    wave3.addColorStop(1, "rgba(255, 240, 220, 0.85)");
+    drawWaveLayer(ctx, w, h, t, 0.76, 0.05, 1.35, 0.22, 2.7, wave3);
+    drawBlob(ctx, w * (0.68 + Math.sin(t * 0.18) * 0.06), h * (0.16 + Math.cos(t * 0.15) * 0.05), Math.max(w, h) * 0.28, "255, 245, 225", 0.7);
+    return;
+  }
+
+  if (preset === "matcha-latte") {
+    // Milky green tea layers — calm natural palette (background for «Матча латте»).
+    fillCanvasBase(ctx, w, h, [
+      [0, "#F8FBF7"],
+      [0.45, "#EEF3EC"],
+      [1, "#DCE7D8"],
+    ]);
+    drawBlob(ctx, w * (0.18 + Math.cos(t * 0.1) * 0.08), h * (0.28 + Math.sin(t * 0.12) * 0.07), Math.max(w, h) * 0.5, "248, 251, 247", 0.9);
+    drawBlob(ctx, w * (0.78 + Math.sin(t * 0.09) * 0.08), h * (0.24 + Math.cos(t * 0.11) * 0.06), Math.max(w, h) * 0.48, "195, 214, 189", 0.55);
+    drawBlob(ctx, w * (0.55 + Math.sin(t * 0.07) * 0.1), h * (0.7 + Math.cos(t * 0.08) * 0.05), Math.max(w, h) * 0.52, "143, 181, 150", 0.35);
+
+    const layer1 = ctx.createLinearGradient(0, h * 0.38, 0, h);
+    layer1.addColorStop(0, "rgba(220, 231, 216, 0.78)");
+    layer1.addColorStop(1, "rgba(195, 214, 189, 0.9)");
+    drawWaveLayer(ctx, w, h, t, 0.48, 0.055, 1.05, 0.24, 0.3, layer1);
+    const layer2 = ctx.createLinearGradient(0, h * 0.55, 0, h);
+    layer2.addColorStop(0, "rgba(248, 251, 247, 0.82)");
+    layer2.addColorStop(1, "rgba(220, 231, 216, 0.78)");
+    drawWaveLayer(ctx, w, h, t, 0.62, 0.05, 0.8, -0.3, 1.7, layer2);
+    const layer3 = ctx.createLinearGradient(0, h * 0.7, 0, h);
+    layer3.addColorStop(0, "rgba(143, 181, 150, 0.5)");
+    layer3.addColorStop(1, "rgba(195, 214, 189, 0.78)");
+    drawWaveLayer(ctx, w, h, t, 0.76, 0.045, 1.25, 0.2, 2.9, layer3);
+    drawBlob(ctx, w * (0.7 + Math.cos(t * 0.16) * 0.06), h * (0.18 + Math.sin(t * 0.14) * 0.05), Math.max(w, h) * 0.3, "248, 251, 247", 0.75);
+    return;
+  }
+
+  if (preset === "aurora") {
+    fillCanvasBase(ctx, w, h, [
+      [0, "#070A18"],
+      [0.5, "#0B1024"],
+      [1, "#11152E"],
+    ]);
+    drawBlob(ctx, w * (0.3 + Math.sin(t * 0.08) * 0.1), h * 0.2, Math.max(w, h) * 0.5, "56, 189, 248", 0.28);
+    drawBlob(ctx, w * (0.72 + Math.cos(t * 0.07) * 0.08), h * 0.35, Math.max(w, h) * 0.5, "192, 132, 252", 0.26);
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    const ribbons = [
+      { base: 0.32, amp: 0.12, freq: 1.1, speed: 0.22, phase: 0, color: "52, 211, 153", width: 0.16 },
+      { base: 0.44, amp: 0.1, freq: 0.8, speed: -0.18, phase: 1.6, color: "56, 189, 248", width: 0.2 },
+      { base: 0.56, amp: 0.09, freq: 1.35, speed: 0.16, phase: 2.9, color: "192, 132, 252", width: 0.14 },
+    ];
+    for (const ribbon of ribbons) {
+      for (let pass = 0; pass < 2; pass++) {
+        ctx.beginPath();
+        const step = Math.max(10, w / 70);
+        const offset = pass === 0 ? 0 : -h * ribbon.width * 0.45;
+        for (let x = 0; x <= w + step; x += step) {
+          const u = x / w;
+          const y =
+            h * ribbon.base +
+            offset +
+            Math.sin(u * Math.PI * 2 * ribbon.freq + t * ribbon.speed + ribbon.phase) * h * ribbon.amp +
+            Math.sin(u * Math.PI * 2 * 2.3 - t * ribbon.speed * 0.7) * h * ribbon.amp * 0.25;
+          if (x === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = `rgba(${ribbon.color}, ${pass === 0 ? 0.16 : 0.09})`;
+        ctx.lineWidth = Math.max(28, h * ribbon.width);
+        ctx.lineCap = "round";
+        ctx.filter = "blur(18px)";
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+    return;
+  }
+
+  // starfield — deep space with twinkling stars and a soft drifting nebula.
+  fillCanvasBase(ctx, w, h, [
+    [0, "#05070F"],
+    [0.55, "#090C19"],
+    [1, "#0E1226"],
+  ]);
+  drawBlob(ctx, w * (0.24 + Math.sin(t * 0.06) * 0.08), h * (0.32 + Math.cos(t * 0.05) * 0.06), Math.max(w, h) * 0.5, "99, 102, 241", 0.3);
+  drawBlob(ctx, w * (0.78 + Math.cos(t * 0.05) * 0.08), h * (0.68 + Math.sin(t * 0.06) * 0.06), Math.max(w, h) * 0.5, "56, 189, 248", 0.18);
+  const count = 170;
+  for (let i = 0; i < count; i++) {
+    const depth = 0.35 + seededUnit(i, 1) * 0.65;
+    const drift = (t * (0.006 + depth * 0.012)) % 1;
+    let x = (seededUnit(i, 2) + drift) % 1;
+    x = x * w;
+    const y = seededUnit(i, 3) * h;
+    const radius = (0.4 + seededUnit(i, 4) * 1.5) * depth;
+    const twinkle = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(t * (0.7 + seededUnit(i, 5) * 1.8) + i));
+    ctx.fillStyle = `rgba(226, 232, 255, ${0.22 + twinkle * 0.65})`;
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function startPresetWallpaper(preset: WallpaperPresetId): void {
+  const canvas = document.createElement("canvas");
+  canvas.className = "wallpaper-canvas";
+  wallpaperEl.appendChild(canvas);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  let width = 0;
+  let height = 0;
+  const resize = () => {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    width = Math.max(1, window.innerWidth);
+    height = Math.max(1, window.innerHeight);
+    canvas.width = Math.floor(width * dpr);
+    canvas.height = Math.floor(height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  };
+  resize();
+  window.addEventListener("resize", resize);
+  wallpaperResize = () => window.removeEventListener("resize", resize);
+
+  const started = performance.now();
+  let last = 0;
+  const frame = (now: number) => {
+    wallpaperRaf = requestAnimationFrame(frame);
+    // ~30 fps is plenty for slow ambient motion and keeps the CPU cool.
+    if (now - last < 1000 / 30) return;
+    last = now;
+    drawPresetWallpaper(ctx, preset, width, height, (now - started) / 1000);
+  };
+  wallpaperRaf = requestAnimationFrame(frame);
+}
+
+function applyWallpaper(settings?: WallpaperSettings): void {
+  const next: WallpaperSettings = { ...WALLPAPER_DEFAULTS, ...(settings ?? {}) };
+  applyGlass(next.opacity, next.blur);
+
+  const key = `${next.kind}|${next.preset ?? ""}|${next.path ?? ""}`;
+  if (key === wallpaperKey) return;
+  wallpaperKey = key;
+
+  stopWallpaper();
+  document.body.classList.toggle("has-wallpaper", next.kind !== "none");
+
+  if (next.kind === "preset" && next.preset) {
+    startPresetWallpaper(next.preset);
+    return;
+  }
+  if ((next.kind === "image" || next.kind === "video") && next.path) {
+    const src = fileUrl(next.path);
+    if (next.kind === "image") {
+      const img = document.createElement("img");
+      img.alt = "";
+      img.decoding = "async";
+      img.addEventListener("error", () => img.remove());
+      img.src = src;
+      wallpaperEl.appendChild(img);
+    } else {
+      const video = document.createElement("video");
+      video.autoplay = true;
+      video.loop = true;
+      video.muted = true;
+      video.playsInline = true;
+      video.setAttribute("muted", "");
+      video.addEventListener("error", () => video.remove());
+      video.src = src;
+      wallpaperEl.appendChild(video);
+      void video.play().catch(() => {});
+    }
+  }
+}
+
+function updateRangeFill(input: HTMLInputElement): void {
+  const min = Number(input.min) || 0;
+  const max = Number(input.max) || 100;
+  const value = Number(input.value) || 0;
+  const pct = max > min ? ((value - min) / (max - min)) * 100 : 0;
+  input.style.setProperty("--range-pct", `${Math.min(100, Math.max(0, pct))}%`);
+}
+
+function syncWallpaperSliders(): void {
+  const opacity = clampNumber(Number(wallpaperOpacityEl.value), 0.35, 1, 0.78);
+  const blur = clampNumber(Number(wallpaperBlurEl.value), 0, 40, 16);
+  wallpaperOpacityValueEl.textContent = `${Math.round(opacity * 100)}%`;
+  wallpaperBlurValueEl.textContent = `${Math.round(blur)} px`;
+  updateRangeFill(wallpaperOpacityEl);
+  updateRangeFill(wallpaperBlurEl);
+}
+
+function syncWallpaperUi(): void {
+  const draft = wallpaperDraft;
+  const value =
+    draft.kind === "preset" && draft.preset
+      ? `preset:${draft.preset}`
+      : draft.kind === "image" || draft.kind === "video"
+        ? "local"
+        : "none";
+  wallpaperSelectEl.value = value;
+  const filePath = draft.kind === "image" || draft.kind === "video" ? draft.path ?? "" : "";
+  wallpaperPathEl.value = filePath;
+  wallpaperPathEl.title = filePath;
+  wallpaperOpacityEl.value = String(clampNumber(draft.opacity, 0.35, 1, 0.78));
+  wallpaperBlurEl.value = String(clampNumber(draft.blur, 0, 40, 16));
+  syncWallpaperSliders();
+}
+
+async function pickWallpaperDraft(): Promise<void> {
+  const picked = await api.pickWallpaper();
+  if (!picked) {
+    syncWallpaperUi();
+    return;
+  }
+  const ext = picked.toLowerCase().split(".").pop() ?? "";
+  const kind = ext === "mp4" || ext === "webm" ? "video" : "image";
+  wallpaperDraft = { ...wallpaperDraft, kind, path: picked };
+  delete wallpaperDraft.preset;
+  syncWallpaperUi();
+  applyWallpaper(wallpaperDraft);
 }
 
 function formatCount(value: number): string {
@@ -1257,6 +1648,8 @@ function handleEvent(event: AgentEvent): void {
         }
         finalizeLive();
         liveReasoning = null;
+        // Keep the token counter live as the conversation grows.
+        void refreshContext();
       }
       break;
     case "done":
@@ -1275,6 +1668,8 @@ function handleEvent(event: AgentEvent): void {
       makeBubble("error", formatText(event.message));
       if (runStartedAt) addTimingNote(performance.now() - runStartedAt, firstTokenAt ? firstTokenAt - runStartedAt : 0);
       setStreaming(false);
+      void refreshSessions();
+      void refreshContext();
       break;
   }
 }
@@ -1800,11 +2195,41 @@ function buildRoleRow(
   };
   enabledLabel.append(enabled, document.createTextNode("вкл"));
 
-  const name = document.createElement("input");
-  name.value = role.name;
-  name.placeholder = "Название роли";
-  name.oninput = () => {
-    role.name = name.value;
+  const kindSelect = document.createElement("select");
+  kindSelect.className = "role-kind";
+  kindSelect.title = "Тип роли. Шаблон задаёт инструкции и доступ к инструментам.";
+  for (const preset of ROLE_PRESETS) {
+    const option = document.createElement("option");
+    option.value = preset.id;
+    option.textContent = preset.name;
+    option.title = preset.hint;
+    kindSelect.appendChild(option);
+  }
+
+  const nameInput = document.createElement("input");
+  nameInput.className = "role-name";
+  nameInput.value = role.name;
+  nameInput.placeholder = "Название роли";
+  nameInput.oninput = () => {
+    role.name = nameInput.value;
+  };
+
+  const syncKindUi = () => {
+    const kind = roleKindOf(role);
+    kindSelect.value = kind;
+    nameInput.style.display = kind === "custom" ? "" : "none";
+  };
+  syncKindUi();
+
+  kindSelect.onchange = () => {
+    const kind = kindSelect.value as RolePresetId;
+    role.kind = kind;
+    const preset = rolePreset(kind);
+    role.name = preset.name;
+    role.prompt = preset.prompt;
+    role.tools = preset.tools;
+    nameInput.value = role.name;
+    void buildRoleRows();
   };
 
   const toolsLabel = document.createElement("label");
@@ -1816,6 +2241,42 @@ function buildRoleRow(
     renderToolChecks();
   };
   toolsLabel.append(tools, document.createTextNode("тулзы"));
+
+  // One-click switch for every MCP tool of the role: turn the whole MCP access
+  // off/on without touching the built-in tools.
+  const mcpNames = toolList.filter((tool) => tool.name.startsWith("mcp__")).map((tool) => tool.name);
+  const isMcpOn = (): boolean => {
+    const list = role.toolList;
+    if (!role.tools) return false;
+    if (!list) return true; // no allowlist = all tools, MCP included
+    return mcpNames.some((name) => list.includes(name));
+  };
+  const mcpButton = document.createElement("button");
+  mcpButton.type = "button";
+  mcpButton.className = "ghost mcp-toggle";
+  const syncMcpButton = (): void => {
+    const hasMcp = mcpNames.length > 0;
+    const on = isMcpOn();
+    mcpButton.disabled = !hasMcp || !role.tools;
+    mcpButton.textContent = on ? "выкл MCP" : "вкл MCP";
+    mcpButton.title = on
+      ? "Выключить все MCP-инструменты у этой роли"
+      : "Включить все MCP-инструменты у этой роли";
+    mcpButton.classList.toggle("off", !on);
+  };
+  mcpButton.onclick = () => {
+    const allNames = toolList.map((tool) => tool.name);
+    const current = role.toolList ? new Set(role.toolList) : new Set(allNames);
+    if (isMcpOn()) {
+      for (const name of mcpNames) current.delete(name);
+    } else {
+      for (const name of mcpNames) current.add(name);
+    }
+    const next = allNames.filter((name) => current.has(name));
+    // Selecting every tool again means "no restriction".
+    role.toolList = next.length === allNames.length ? undefined : next;
+    renderToolChecks();
+  };
 
   const parallelLabel = document.createElement("label");
   const parallel = document.createElement("input");
@@ -1838,8 +2299,10 @@ function buildRoleRow(
 
   head.append(
     enabledLabel,
-    name,
+    kindSelect,
+    nameInput,
     toolsLabel,
+    mcpButton,
     parallelLabel,
     smallButton("↑", () => moveRole(index, -1)),
     smallButton("↓", () => moveRole(index, 1)),
@@ -1954,6 +2417,27 @@ function buildRoleRow(
     role.model = modelInput.value.trim() || undefined;
   };
 
+  const effortRoleSelect = document.createElement("select");
+  const effortAuto = document.createElement("option");
+  effortAuto.value = "";
+  effortAuto.textContent = "как в API (по умолчанию)";
+  effortRoleSelect.appendChild(effortAuto);
+  for (const level of ["low", "medium", "high", "max"]) {
+    const option = document.createElement("option");
+    option.value = level;
+    option.textContent = EFFORT_LABELS[level] ?? level;
+    effortRoleSelect.appendChild(option);
+  }
+  effortRoleSelect.value =
+    role.effort && role.effort !== "default" ? role.effort : "";
+  effortRoleSelect.onchange = () => {
+    role.effort = effortRoleSelect.value
+      ? (effortRoleSelect.value as EffortLevel)
+      : undefined;
+  };
+  effortRoleSelect.title =
+    "Уровень рассуждений для этой роли. Пусто — как в API (глобальная настройка).";
+
   const workersInput = document.createElement("input");
   workersInput.type = "number";
   workersInput.min = "0";
@@ -2008,6 +2492,13 @@ function buildRoleRow(
   fields.append(apiLabel, apiWrap);
 
   fields.appendChild(labeledField("Модель", modelInput, "Пусто — модель API по умолчанию"));
+  fields.appendChild(
+    labeledField(
+      "Рассуждения (effort)",
+      effortRoleSelect,
+      "Пусто — как в API (глобальная настройка)",
+    ),
+  );
   fields.appendChild(
     labeledField(
       "Воркеров (параллельно; пусто — по шагам плана)",
@@ -2132,11 +2623,12 @@ function buildRoleRow(
   // Per-role tool allowlist: everything checked (or the field unset) = all tools.
   const toolsListLabel = document.createElement("span");
   toolsListLabel.className = "role-label";
-  toolsListLabel.textContent = "Инструменты";
+  toolsListLabel.textContent = "Инструменты и MCP";
   const toolsWrap = document.createElement("div");
   toolsWrap.className = "api-rows";
   function renderToolChecks(): void {
     toolsWrap.innerHTML = "";
+    syncMcpButton();
     if (!role.tools) {
       const off = document.createElement("span");
       off.className = "api-hint";
@@ -2152,8 +2644,6 @@ function buildRoleRow(
       return;
     }
     const selected = role.toolList ? new Set(role.toolList) : null;
-    const grid = document.createElement("div");
-    grid.className = "tool-checks";
     const hint = document.createElement("span");
     hint.className = "api-hint";
     const syncHint = () => {
@@ -2161,27 +2651,65 @@ function buildRoleRow(
         ? `только отмеченные (${role.toolList.length})`
         : "все инструменты (по умолчанию)";
     };
-    for (const tool of toolList) {
-      const label = document.createElement("label");
-      label.className = "toggle tool-check";
-      label.title = tool.description || tool.name;
-      const box = document.createElement("input");
-      box.type = "checkbox";
-      box.dataset.name = tool.name;
-      box.checked = selected ? selected.has(tool.name) : true;
-      box.onchange = () => {
-        const checked = Array.from(grid.querySelectorAll<HTMLInputElement>("input"))
-          .filter((input) => input.checked)
-          .map((input) => input.dataset.name ?? "");
-        // All known tools checked means "no restriction" (future tools included).
-        role.toolList = checked.length === toolList.length ? undefined : checked;
-        syncHint();
-      };
-      label.append(box, document.createTextNode(tool.name));
-      grid.appendChild(label);
+    const onToggle = () => {
+      const checked = Array.from(
+        toolsWrap.querySelectorAll<HTMLInputElement>("input[type=checkbox]"),
+      )
+        .filter((input) => input.checked)
+        .map((input) => input.dataset.name ?? "");
+      // All known tools checked means "no restriction" (future tools included).
+      role.toolList = checked.length === toolList.length ? undefined : checked;
+      syncHint();
+      syncMcpButton();
+    };
+    const buildGrid = (tools: ToolInfo[], shortLabel = false): HTMLElement => {
+      const grid = document.createElement("div");
+      grid.className = "tool-checks";
+      for (const tool of tools) {
+        const labelEl = document.createElement("label");
+        labelEl.className = "toggle tool-check";
+        labelEl.title = tool.description || tool.name;
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.dataset.name = tool.name;
+        box.checked = selected ? selected.has(tool.name) : true;
+        box.onchange = onToggle;
+        const text = shortLabel ? (tool.name.split("__").slice(2).join("__") || tool.name) : tool.name;
+        labelEl.append(box, document.createTextNode(text));
+        grid.appendChild(labelEl);
+      }
+      return grid;
+    };
+
+    const builtins = toolList.filter((tool) => !tool.name.startsWith("mcp__"));
+    const mcpTools = toolList.filter((tool) => tool.name.startsWith("mcp__"));
+
+    if (builtins.length > 0) toolsWrap.appendChild(buildGrid(builtins));
+
+    // MCP tools get their own category, grouped per server (names: mcp__<server>__<tool>).
+    if (mcpTools.length > 0) {
+      const byServer = new Map<string, ToolInfo[]>();
+      for (const tool of mcpTools) {
+        const serverId = tool.name.split("__")[1] ?? "mcp";
+        const list = byServer.get(serverId) ?? [];
+        list.push(tool);
+        byServer.set(serverId, list);
+      }
+      for (const [serverId, tools] of byServer) {
+        const group = document.createElement("div");
+        group.className = "tool-group";
+        const groupHead = document.createElement("span");
+        groupHead.className = "tool-group-label";
+        const serverName = tools[0]?.description.match(/^\[(.*?)\]/)?.[1] ?? serverId;
+        groupHead.textContent = `MCP · ${serverName}`;
+        group.append(groupHead, buildGrid(tools, true));
+        toolsWrap.appendChild(group);
+      }
     }
+
     syncHint();
-    toolsWrap.append(grid, hint);
+    syncMcpButton();
+    toolsWrap.append(hint);
   }
   renderToolChecks();
   fields.append(toolsListLabel, toolsWrap);
@@ -2846,8 +3374,10 @@ async function openSettings(): Promise<void> {
   memoryFileEl.value = config.memoryFile || "AGENTS.md";
   updateMemoryStatus();
   memoryTextEl.value = await api.memoryRead(effectiveWorkspace() ?? undefined);
-  themeSelect.value = config.theme ?? "ukraine";
+  themeSelect.value = config.theme ?? "obsidian";
   showReasoningEl.checked = config.showReasoning !== false;
+  wallpaperDraft = { ...WALLPAPER_DEFAULTS, ...(config.wallpaper ?? {}) };
+  syncWallpaperUi();
   const ctx = config.context;
   ctxPruneEl.checked = ctx?.prune !== false;
   ctxKeepToolsEl.value = String(ctx?.keepToolResults ?? 4);
@@ -2918,6 +3448,48 @@ function wireUi(): void {
     const folder = await api.pickFolder();
     if (folder) workspaceEl.value = folder;
   };
+
+  // Wallpaper + glass controls (live preview; persisted on Save).
+  wallpaperSelectEl.onchange = () => {
+    const value = wallpaperSelectEl.value;
+    if (value === "local") {
+      void pickWallpaperDraft();
+      return;
+    }
+    if (value === "none") {
+      wallpaperDraft = { ...wallpaperDraft, kind: "none" };
+      delete wallpaperDraft.preset;
+      delete wallpaperDraft.path;
+    } else if (value.startsWith("preset:")) {
+      const preset = value.slice("preset:".length) as WallpaperPresetId;
+      wallpaperDraft = { ...wallpaperDraft, kind: "preset", preset };
+      delete wallpaperDraft.path;
+    }
+    syncWallpaperUi();
+    applyWallpaper(wallpaperDraft);
+  };
+  $<HTMLButtonElement>("wallpaper-pick").onclick = () => void pickWallpaperDraft();
+  const onGlassSliderInput = () => {
+    wallpaperDraft = {
+      ...wallpaperDraft,
+      opacity: clampNumber(Number(wallpaperOpacityEl.value), 0.35, 1, 0.78),
+      blur: clampNumber(Number(wallpaperBlurEl.value), 0, 40, 16),
+    };
+    syncWallpaperSliders();
+    applyGlass(wallpaperDraft.opacity, wallpaperDraft.blur);
+  };
+  wallpaperOpacityEl.oninput = onGlassSliderInput;
+  wallpaperBlurEl.oninput = onGlassSliderInput;
+  $<HTMLButtonElement>("wallpaper-reset").onclick = () => {
+    wallpaperDraft = { ...WALLPAPER_DEFAULTS };
+    syncWallpaperUi();
+    applyWallpaper(wallpaperDraft);
+  };
+  // Keep the range track fill in sync for any slider added later.
+  document.addEventListener("input", (event) => {
+    const target = event.target;
+    if (target instanceof HTMLInputElement && target.type === "range") updateRangeFill(target);
+  });
   $<HTMLButtonElement>("add-provider").onclick = () => {
     config.providers.push({
       id: `custom-${Date.now()}`,
@@ -2959,18 +3531,41 @@ function wireUi(): void {
     await buildPluginsPanel();
   };
   wireStoreFilters();
-  $<HTMLButtonElement>("add-role").onclick = () => {
-    config.pipeline.push({
-      id: `role-${Date.now()}`,
-      name: "Новая роль",
-      tools: true,
-      enabled: true,
-      prompt: "Опиши роль…",
-    });
-    void buildRoleRows();
-  };
+
+  // Add-role buttons: pick a template instead of typing a name.
+  const addRoleRow = $<HTMLDivElement>("add-role-row");
+  const addRoleLabel = document.createElement("span");
+  addRoleLabel.className = "api-hint";
+  addRoleLabel.textContent = "Добавить роль:";
+  addRoleRow.appendChild(addRoleLabel);
+  for (const preset of ROLE_PRESETS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ghost role-add";
+    btn.textContent = `+ ${preset.name}`;
+    btn.title = preset.hint;
+    btn.onclick = () => {
+      const used = config.pipeline.map((role) => role.name);
+      config.pipeline.push({
+        id: `${preset.id}-${Date.now()}`,
+        name: uniqueRoleName(preset.name, used),
+        kind: preset.id,
+        tools: preset.tools,
+        enabled: true,
+        prompt: preset.prompt,
+      });
+      void buildRoleRows();
+    };
+    addRoleRow.appendChild(btn);
+  }
+  const addRoleHint = document.createElement("span");
+  addRoleHint.className = "api-hint";
+  addRoleHint.textContent = "можно несколько — дубли нумеруются";
+  addRoleRow.appendChild(addRoleHint);
   $<HTMLButtonElement>("cancel-settings").onclick = async () => {
     config = await api.getConfig();
+    applyTheme();
+    applyWallpaper(config.wallpaper);
     settingsEl.close();
   };
   $<HTMLButtonElement>("save-settings").onclick = async () => {
@@ -2978,7 +3573,8 @@ function wireUi(): void {
     config.systemPrompt = systemPromptEl.value;
     config.memoryFile = memoryFileEl.value.trim() || "AGENTS.md";
     config.pipelineEnabled = pipelineEnabledEl.checked;
-    config.theme = (themeSelect.value as ThemeName) ?? "ukraine";
+    config.theme = (themeSelect.value as ThemeName) ?? "obsidian";
+    config.wallpaper = { ...wallpaperDraft };
     config.showReasoning = showReasoningEl.checked;
     config.subagents = {
       enabled: subagentsEnabledEl.checked,
@@ -3011,6 +3607,7 @@ function wireUi(): void {
       // No workspace selected; keep the settings but skip writing the notes.
     }
     applyTheme();
+    applyWallpaper(config.wallpaper);
     initProviderSelect();
     await initModelSelect();
     initEffortSelect();
@@ -3266,7 +3863,9 @@ async function init(): Promise<void> {
   config = await api.getConfig();
   api.onEvent(handleEvent);
   applyTheme();
+  applyWallpaper(config.wallpaper);
   enhanceAllControls();
+  wireWindowControls();
   wireUi();
   wireSettingsTabs();
   wireDragDrop();

@@ -349,37 +349,83 @@ export async function runAgent(o: RunOptions): Promise<void> {
     o.onPersist();
   }
 
+  // A request that fails because of the key/quota (or the network) is retried on
+  // the next key in the rotation pool, so one exhausted key does not stop a run.
+  const isKeyError = (err: any): boolean => {
+    if (err?.name === "AbortError") return false;
+    const match = String(err?.message ?? err).match(/HTTP (\d{3})/);
+    if (!match) return true; // network / transport error
+    const status = Number(match[1]);
+    return (
+      status === 401 ||
+      status === 402 ||
+      status === 403 ||
+      status === 408 ||
+      status === 409 ||
+      status === 429 ||
+      status >= 500
+    );
+  };
+  const briefError = (err: any) =>
+    String(err?.message ?? err)
+      .replace(/\s+/g, " ")
+      .slice(0, 90);
+
   for (let step = 0; step < MAX_STEPS; step++) {
     maybeRotate();
-    const provider = providers[state.index];
+    let provider = providers[state.index];
     let reasoning = "";
     let reasoningStart = 0;
-    const request: PluginRequest = {
-      model: provider.model,
-      effort: provider.effort,
-      messages: buildRequest(o),
-      tools: specs,
-    };
-    if (o.beforeRequest) await o.beforeRequest(request);
+    let result: Awaited<ReturnType<typeof streamChat>> | null = null;
+    let lastError: any = null;
+    let request: PluginRequest | null = null;
+    // One attempt per key: on a key error try the next one before giving up.
+    const attempts = rotation && providers.length > 1 ? providers.length : 1;
 
-    const result = await streamChat({
-      ...provider,
-      model: request.model,
-      effort: request.effort,
-      messages: request.messages,
-      tools: request.tools,
-      signal: o.signal,
-      onDelta: (text) => emit({ type: "delta", sessionId: sid, text }),
-      onReasoning: (text) => {
-        if (!reasoningStart) reasoningStart = Date.now();
-        reasoning += text;
-        emit({ type: "reasoning", sessionId: sid, text });
-      },
-    });
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt > 0) {
+        const nextIndex = (state.index + 1) % providers.length;
+        switchTo(nextIndex, `ошибка ключа: ${briefError(lastError)}`, true);
+      }
+      provider = providers[state.index];
+      reasoning = "";
+      reasoningStart = 0;
+      request = {
+        model: provider.model,
+        effort: provider.effort,
+        messages: buildRequest(o),
+        tools: specs,
+      };
+      if (o.beforeRequest) await o.beforeRequest(request);
+
+      try {
+        result = await streamChat({
+          ...provider,
+          model: request.model,
+          effort: request.effort,
+          messages: request.messages,
+          tools: request.tools,
+          signal: o.signal,
+          onDelta: (text) => emit({ type: "delta", sessionId: sid, text }),
+          onReasoning: (text) => {
+            if (!reasoningStart) reasoningStart = Date.now();
+            reasoning += text;
+            emit({ type: "reasoning", sessionId: sid, text });
+          },
+        });
+        break;
+      } catch (err) {
+        if (o.signal.aborted || !rotation || providers.length <= 1 || !isKeyError(err)) {
+          throw err;
+        }
+        lastError = err;
+      }
+    }
+    if (!result) throw lastError ?? new Error("Нет доступных ключей для запроса");
 
     // Let plugins post-process the response before it enters the conversation.
     const response: PluginResponse = {
-      model: request.model,
+      model: request!.model,
       text: result.content,
       reasoning,
       toolCalls: result.tool_calls,

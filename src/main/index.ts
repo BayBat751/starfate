@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -52,12 +52,15 @@ const pendingApprovals = new Map<string, PendingApproval>();
 const sessionGrants = new Map<string, Set<string>>();
 
 function createWindow(): void {
+  // Custom frameless title bar is rendered by the renderer (see #titlebar).
+  Menu.setApplicationMenu(null);
   win = new BrowserWindow({
     width: 1240,
     height: 840,
     minWidth: 900,
     minHeight: 600,
-    backgroundColor: "#0f1115",
+    frame: false,
+    backgroundColor: "#0B0D10",
     title: "Starfate",
     icon: appIconPath(),
     webPreferences: {
@@ -67,7 +70,17 @@ function createWindow(): void {
       sandbox: false,
     },
   });
+  win.setMenu(null);
   win.loadFile(path.join(__dirname, "../renderer/index.html"));
+
+  // Keep the renderer's maximize/restore button in sync with OS actions
+  // (double-click, Win+Up, snapping, etc.).
+  const notifyMaximized = () => {
+    if (!win || win.isDestroyed()) return;
+    win.webContents.send("window:maximized", win.isMaximized());
+  };
+  win.on("maximize", notifyMaximized);
+  win.on("unmaximize", notifyMaximized);
   win.on("closed", () => {
     win = null;
   });
@@ -203,7 +216,9 @@ function contextStats(session: Session, config: AppConfig): SessionStats {
   const provider = activeProvider(config);
   const model = provider?.model ?? "—";
   const modelConfig = provider ? findModelConfig(provider, model) : undefined;
-  const contextLimit = modelConfig?.contextWindow ?? 0;
+  // Same conservative fallback as auto-compaction, so the context ring/percent
+  // still work when the model config has no explicit window.
+  const contextLimit = modelConfig?.contextWindow ?? 64_000;
 
   let inputTokens = 0;
   let outputTokens = 0;
@@ -522,6 +537,39 @@ function registerIpc(): void {
     return result.canceled ? null : result.filePaths[0];
   });
 
+  ipcMain.handle("wallpaper:pick", async () => {
+    if (!win) return null;
+    const result = await dialog.showOpenDialog(win, {
+      title: "Выбрать обои",
+      properties: ["openFile"],
+      filters: [
+        { name: "Изображения и видео", extensions: ["png", "jpg", "jpeg", "webp", "mp4", "webm"] },
+        { name: "Изображения", extensions: ["png", "jpg", "jpeg", "webp"] },
+        { name: "Видео", extensions: ["mp4", "webm"] },
+      ],
+    });
+    return result.canceled ? null : (result.filePaths[0] ?? null);
+  });
+
+  ipcMain.handle("window:minimize", () => {
+    win?.minimize();
+    return true;
+  });
+
+  ipcMain.handle("window:toggleMaximize", () => {
+    if (!win) return false;
+    if (win.isMaximized()) win.unmaximize();
+    else win.maximize();
+    return win.isMaximized();
+  });
+
+  ipcMain.handle("window:close", () => {
+    win?.close();
+    return true;
+  });
+
+  ipcMain.handle("window:isMaximized", () => win?.isMaximized() ?? false);
+
   ipcMain.handle("files:pick", async (): Promise<AttachmentMeta[]> => {
     if (!win) return [];
     const result = await dialog.showOpenDialog(win, {
@@ -656,7 +704,7 @@ function registerIpc(): void {
               return found ? [found] : [];
             });
             const pool = (chosen.length > 0 ? chosen : [provider]).map((p) =>
-              runtimeProvider(p, role.model || p.model, config.effort),
+              runtimeProvider(p, role.model || p.model, role.effort ?? config.effort),
             );
             // Each parallel worker gets its own rotation counter so they do not
             // fight over one shared index.
